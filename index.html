@@ -253,6 +253,11 @@
   .pm-item .nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .pm-note { border-radius: 10px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .pm-err { border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; background: var(--bad-soft); color: var(--bad); font-weight: 600; word-break: break-word; }
+  .scan { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .scan:last-child { border-bottom: 0; }
+  .scan img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; flex: none; background: var(--line); }
+  .scan .nm { flex: 1; min-width: 0; }
+  .scan .nm b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pm-foot { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 4px; }
   .pm-foot select { width: auto; }
   .pm-foot .tot { margin-left: auto; font-weight: 700; }
@@ -435,6 +440,12 @@
       </form>
       <input type="file" id="camInput" accept="image/*" capture="environment" hidden>
       <input type="file" id="upInput" accept="image/*" hidden>
+    </div>
+
+    <div class="card" id="scanCard" hidden>
+      <h2>Recent photo scans</h2>
+      <p class="muted small" style="margin-top:-6px">Saved from photos you've added. Tap one to add it again. No new scan needed.</p>
+      <div id="scanList"></div>
     </div>
 
     <div class="card">
@@ -1281,7 +1292,11 @@ function prepImage(blob, max = 1568) {
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
       URL.revokeObjectURL(url);
       const dataUrl = c.toDataURL('image/jpeg', 0.85);
-      resolve({ dataUrl, b64: dataUrl.split(',')[1] });
+      // small copy for the saved scan history
+      const t = Math.min(1, 360 / Math.max(c.width, c.height)), tc = document.createElement('canvas');
+      tc.width = Math.max(1, Math.round(c.width * t)); tc.height = Math.max(1, Math.round(c.height * t));
+      tc.getContext('2d').drawImage(c, 0, 0, tc.width, tc.height);
+      resolve({ dataUrl, b64: dataUrl.split(',')[1], thumb: tc.toDataURL('image/jpeg', 0.7) });
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("That file doesn't look like a readable image.")); };
     img.src = url;
@@ -1334,7 +1349,7 @@ async function analyzePhoto(file) {
       qty: 1, cal: round(num(i.calories)), prot: Math.round(num(i.protein_g ?? i.protein) * 10) / 10,
     }));
     if (ctl.signal.aborted) return;
-    pmShowResults(img.dataUrl, data);
+    pmShowResults(img.dataUrl, data, { thumb: img.thumb });
   } catch (err) {
     if (ctl.signal.aborted) return;
     pmTitle.textContent = 'Photo scan failed';
@@ -1344,8 +1359,8 @@ async function analyzePhoto(file) {
   } finally { if (pmAbort === ctl) pmAbort = null; }
 }
 
-function pmShowResults(thumb, data) {
-  pmTitle.textContent = pmItems.length ? 'Review & add' : 'Nothing found';
+function pmShowResults(thumb, data, src = {}) {
+  pmTitle.textContent = pmItems.length ? (src.fromHistory ? 'Add again' : 'Review & add') : 'Nothing found';
   const isLabel = data.type === 'label';
   const itemsHtml = pmItems.map((it, i) => `
     <div class="pm-item" data-i="${i}">
@@ -1392,12 +1407,68 @@ function pmShowResults(thumb, data) {
         perCal: x.cal, cal: x.qty * x.cal, perProtein: x.prot, protein: x.qty * x.prot,
       });
     }
+    // remember scanned foods so they show up in the name search too
+    for (const x of picked) {
+      const nm = x.name.trim();
+      if (!allFoods().some(f => f.name.toLowerCase() === nm.toLowerCase()))
+        state.customFoods.push({ name: nm, cal: x.cal, protein: x.prot, serving: x.serving });
+    }
     resyncClosed(k); save(); renderDiary();
+    if (src.fromHistory) {          // keep any edits you made on the saved scan
+      const s = scans.find(z => z.id === src.fromHistory);
+      if (s) { s.items = pmItems.map(({ name, serving, cal, prot }) => ({ name, serving, cal, prot })); saveScans(); }
+    } else if (src.thumb) {
+      scans.unshift({ id: uid(), ts: Date.now(), thumb: src.thumb, type: data.type === 'label' ? 'label' : 'food', notes: String(data.notes || ''),
+        items: pmItems.filter(x => x.name.trim()).map(({ name, serving, cal, prot }) => ({ name: name.trim(), serving, cal, prot })) });
+      saveScans();
+    }
+    renderScans();
     const kc = picked.reduce((s, x) => s + x.qty * x.cal, 0);
     pmClose(); toast(`Added ${picked.length} item${picked.length === 1 ? '' : 's'} (${round(kc)} kcal) to ${meal}`);
   };
   refresh();
 }
+
+/* ---- saved scan history (separate from `state` so thumbnails don't bloat backups) ---- */
+const SCAN_KEY = 'mfp-scans-v1', SCAN_MAX = 25;
+let scans = (() => { try { const s = JSON.parse(localStorage.getItem(SCAN_KEY)); return Array.isArray(s) ? s : []; } catch { return []; } })();
+function saveScans() {
+  scans = scans.slice(0, SCAN_MAX);
+  for (;;) {
+    try { localStorage.setItem(SCAN_KEY, JSON.stringify(scans)); return; }
+    catch { if (scans.length <= 1) return; scans.pop(); }   // storage full: drop the oldest
+  }
+}
+function renderScans() {
+  $('#scanCard').hidden = !scans.length;
+  $('#scanList').innerHTML = scans.map(s => {
+    const kc = s.items.reduce((a, x) => a + x.cal, 0), p = s.items.reduce((a, x) => a + x.prot, 0);
+    return `<div class="scan" data-id="${s.id}" tabindex="0" role="button" aria-label="Add again">
+      <img src="${s.thumb}" alt="">
+      <div class="nm"><b>${esc(s.items.map(x => x.name).join(', ') || 'Scan')}</b>
+        <div class="muted small">${s.type === 'label' ? '🏷 Label' : '🍽 Photo'} · ${round(kc)} kcal${p ? ` · ${fmtG(p)} g protein` : ''} · ${new Date(s.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</div></div>
+      <button class="btn" type="button" data-scan="add">Add</button>
+      <button class="icon" type="button" data-scan="del" title="Delete saved scan" aria-label="Delete saved scan">✕</button>
+    </div>`;
+  }).join('');
+}
+function openScan(id) {
+  const s = scans.find(z => z.id === id); if (!s) return;
+  pmOpen('Add again');
+  pmItems = s.items.map(x => ({ on: true, qty: 1, ...x }));
+  pmShowResults(s.thumb, { type: s.type, notes: s.notes }, { fromHistory: id });
+}
+$('#scanList').addEventListener('click', e => {
+  const row = e.target.closest('.scan'); if (!row) return;
+  if (e.target.closest('[data-scan="del"]')) {
+    scans = scans.filter(z => z.id !== row.dataset.id); saveScans(); renderScans(); toast('Saved scan deleted');
+  } else openScan(row.dataset.id);
+});
+$('#scanList').addEventListener('keydown', e => {
+  const row = e.target.closest('.scan');
+  if (row && e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openScan(row.dataset.id); }
+});
+renderScans();
 
 /* ---- AI settings (Goals tab) ---- */
 function renderAI() {
@@ -1678,6 +1749,7 @@ document.addEventListener('click', e => {
     case 'import': $('#importFile').click(); break;
     case 'reset':
       if (confirm('Delete ALL entries, history, and goals? This cannot be undone.')) {
+        scans = []; saveScans(); renderScans();
         state = defaultState(); save(); ui.date = today(); ui.anchor = today(); render(); toast('Everything reset');
       }
       break;
