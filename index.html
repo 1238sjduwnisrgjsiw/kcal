@@ -253,6 +253,9 @@
   .pm-item .nums { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   .pm-note { border-radius: 10px; padding: 8px 12px; margin-bottom: 12px; font-size: 13px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .pm-err { border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; background: var(--bad-soft); color: var(--bad); font-weight: 600; word-break: break-word; }
+  .whorow { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+  .whorow label { margin: 0; font-size: 18px; }
+  .whorow select { width: auto; min-width: 140px; max-width: 55%; font-weight: 700; }
   .scan { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
   .scan:last-child { border-bottom: 0; }
   .scan img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; flex: none; background: var(--line); }
@@ -386,6 +389,11 @@
 </header>
 
 <main>
+  <div class="whorow">
+    <label for="whoSel" aria-label="Profile">👤</label>
+    <select id="whoSel"></select>
+    <button class="btn" type="button" id="whoAdd">+ Add person</button>
+  </div>
   <!-- ======================= DIARY ======================= -->
   <section id="view-diary" class="view active">
     <div class="datenav">
@@ -514,6 +522,18 @@
   <!-- ======================= GOALS ======================= -->
   <section id="view-goals" class="view">
     <div class="card">
+      <h2>👤 Profile</h2>
+      <p class="muted small" style="margin-top:0">Each person has their own food diary, goals, exercise history and saved scans. Everything saves automatically in this browser, so it's still here after a reload. Switch people with the menu at the top of the page.</p>
+      <form id="pfForm" autocomplete="off">
+        <div class="formgrid"><div><label for="pfName">Name</label><input id="pfName" maxlength="30" required></div></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn primary" type="submit">Save name</button>
+          <button class="btn danger" type="button" id="pfDelete">Delete this person</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
       <h2>Daily calorie goal</h2>
       <form id="goalForm">
         <div class="formgrid">
@@ -570,7 +590,7 @@
 
     <div class="card">
       <h2>Your data</h2>
-      <p class="muted small" style="margin-top:0">Everything is stored in this browser (localStorage). Export a backup if you want to move it or keep it safe.</p>
+      <p class="muted small" style="margin-top:0">Everything is saved automatically in this browser (with a second safety copy in case the browser clears its storage). It does not sync between devices. Export a backup to move this person's data to another phone or computer.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn" data-action="export">⬇ Export backup</button>
         <button class="btn" data-action="import">⬆ Import backup</button>
@@ -761,8 +781,69 @@ const BOTH_STORES = [
 const SHARED_FOODS = ['Aldi', "Trader Joe's"].flatMap(s => BOTH_STORES.map(mk(s)));
 FOODS.push(...STORE_FOODS, ...STORE_FOODS_2, ...SHARED_FOODS);
 
+/* ================== Storage (localStorage + IndexedDB safety copy) & profiles ================== */
+/* Every write goes through store()/unstore(). localStorage is the primary copy; an IndexedDB mirror lets us
+   restore everything if the browser ever wipes localStorage on its own. */
+const mirror = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('no idb'));
+    const r = indexedDB.open('mfp-mirror', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  }));
+  const write = fn => open().then(db => new Promise((res, rej) => {
+    const tx = db.transaction('kv', 'readwrite'); fn(tx.objectStore('kv')); tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+  })).catch(() => {});
+  return {
+    set: (k, v) => write(s => s.put(v, k)),
+    del: k => write(s => s.delete(k)),
+    all: () => open().then(db => new Promise(res => {
+      const out = {}, r = db.transaction('kv').objectStore('kv').openCursor();
+      r.onsuccess = () => { const c = r.result; if (c) { out[c.key] = c.value; c.continue(); } else res(out); };
+      r.onerror = () => res(out);
+    })).catch(() => ({})),
+  };
+})();
+function store(key, val) {
+  mirror.set(key, val);
+  try { localStorage.setItem(key, val); return true; } catch { return false; }
+}
+function unstore(key) { try { localStorage.removeItem(key); } catch {} mirror.del(key); }
+const readKey = key => { try { return localStorage.getItem(key); } catch { return null; } };
+
+const PROFILES_KEY = 'mfp-profiles-v1';
+function loadProfiles() {
+  try {
+    const p = JSON.parse(readKey(PROFILES_KEY));
+    if (p && Array.isArray(p.list) && p.list.length) { if (!p.list.some(x => x.id === p.active)) p.active = p.list[0].id; return p; }
+  } catch {}
+  return { active: 'default', list: [{ id: 'default', name: 'Me' }] };   // 'default' keeps pre-profile data
+}
+let profiles = loadProfiles();
+const saveProfiles = () => store(PROFILES_KEY, JSON.stringify(profiles));
+const activeProfile = () => profiles.list.find(p => p.id === profiles.active);
+const dataKeyFor = id => id === 'default' ? 'mfp-personal-v1' : `mfp-personal-v1:${id}`;
+const scanKeyFor = id => id === 'default' ? 'mfp-scans-v1' : `mfp-scans-v1:${id}`;
+const dataKey = () => dataKeyFor(profiles.active);
+
+// Restore anything the browser dropped from localStorage, and seed the mirror with what we already have.
+(async function recover() {
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch {}
+  let have = [];
+  try { have = Object.keys(localStorage).filter(k => k.startsWith('mfp-')); } catch { return; }
+  const saved = await mirror.all();
+  let restored = 0;
+  for (const [k, v] of Object.entries(saved)) {
+    if (!k.startsWith('mfp-') || typeof v !== 'string' || have.includes(k)) continue;
+    try { localStorage.setItem(k, v); restored++; } catch {}
+  }
+  for (const k of have) if (!(k in saved)) mirror.set(k, readKey(k));
+  if (restored) location.reload();      // reload once so the restored data is what gets shown
+})();
+
 /* ================== State ================== */
-const KEY = 'mfp-personal-v1';
+let loadWarning = '';
 const defaultState = () => ({
   goal: { mode: 'under', calories: 2000, tolerance: 10, protein: 100, requireProtein: true },
   weekStart: 0,
@@ -775,15 +856,31 @@ const defaultState = () => ({
 });
 let state = load();
 function load() {
+  const raw = readKey(dataKey());
+  if (raw == null) return defaultState();
   try {
-    const s = JSON.parse(localStorage.getItem(KEY));
-    const st = s ? Object.assign(defaultState(), s) : defaultState();
+    const s = JSON.parse(raw);
+    if (!s || typeof s !== 'object') throw new Error('bad data');
+    const st = Object.assign(defaultState(), s);
     // older saves predate the protein goal: give them the default one
     if (st.goal.protein === undefined) { st.goal.protein = 100; st.goal.requireProtein = true; }
     return st;
-  } catch { return defaultState(); }
+  } catch {
+    // never silently wipe: keep the unreadable copy so it can be recovered by hand
+    store(`${dataKey()}:unreadable-${Date.now()}`, raw);
+    loadWarning = "Your saved data couldn't be read, so this profile was started fresh. The old data was kept aside, so don't clear browser data yet.";
+    return defaultState();
+  }
 }
-function save() { localStorage.setItem(KEY, JSON.stringify(state)); }
+let saveWarned = false;
+function save() {
+  const ok = store(dataKey(), JSON.stringify(state));
+  if (!ok && !saveWarned) {
+    saveWarned = true;
+    alert("Your browser wouldn't save the latest changes (storage may be full or blocked, or you're in a private window). Use Goals → Export backup so you don't lose them.");
+  }
+  return ok;
+}
 
 /* ================== Helpers ================== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -1220,7 +1317,7 @@ const AI_KEY = 'mfp-ai-v1';   // kept out of `state` so API keys never end up in
 const AI_DEFAULT_MODEL = { anthropic: 'claude-sonnet-4-5', openai: 'gpt-4o' };
 function loadAI() {
   const base = { provider: 'anthropic', key: '', model: '' };
-  try { return Object.assign(base, JSON.parse(localStorage.getItem(AI_KEY)) || {}); } catch { return base; }
+  try { return Object.assign(base, JSON.parse(readKey(AI_KEY)) || {}); } catch { return base; }
 }
 let ai = loadAI();
 
@@ -1430,14 +1527,12 @@ function pmShowResults(thumb, data, src = {}) {
 }
 
 /* ---- saved scan history (separate from `state` so thumbnails don't bloat backups) ---- */
-const SCAN_KEY = 'mfp-scans-v1', SCAN_MAX = 25;
-let scans = (() => { try { const s = JSON.parse(localStorage.getItem(SCAN_KEY)); return Array.isArray(s) ? s : []; } catch { return []; } })();
+const SCAN_MAX = 25;
+const loadScans = () => { try { const s = JSON.parse(readKey(scanKeyFor(profiles.active))); return Array.isArray(s) ? s : []; } catch { return []; } };
+let scans = loadScans();
 function saveScans() {
   scans = scans.slice(0, SCAN_MAX);
-  for (;;) {
-    try { localStorage.setItem(SCAN_KEY, JSON.stringify(scans)); return; }
-    catch { if (scans.length <= 1) return; scans.pop(); }   // storage full: drop the oldest
-  }
+  while (!store(scanKeyFor(profiles.active), JSON.stringify(scans)) && scans.length > 1) scans.pop();   // storage full: drop the oldest
 }
 function renderScans() {
   $('#scanCard').hidden = !scans.length;
@@ -1480,10 +1575,10 @@ $('#aiProvider').addEventListener('change', () => { $('#aiModel').placeholder = 
 $('#aiForm').addEventListener('submit', e => {
   e.preventDefault();
   ai = { provider: $('#aiProvider').value, key: $('#aiKey').value.trim(), model: $('#aiModel').value.trim() };
-  localStorage.setItem(AI_KEY, JSON.stringify(ai)); renderAI(); toast(ai.key ? 'Photo scanning saved' : 'Key removed');
+  store(AI_KEY, JSON.stringify(ai)); renderAI(); toast(ai.key ? 'Photo scanning saved' : 'Key removed');
 });
 $('#aiClear').addEventListener('click', () => {
-  ai.key = ''; localStorage.setItem(AI_KEY, JSON.stringify(ai)); renderAI(); toast('Key removed');
+  ai.key = ''; store(AI_KEY, JSON.stringify(ai)); renderAI(); toast('Key removed');
 });
 
 /* ================== Habit tracker ================== */
@@ -1744,11 +1839,11 @@ document.addEventListener('click', e => {
     case 'export': {
       const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
       const a2 = document.createElement('a'); a2.href = URL.createObjectURL(blob);
-      a2.download = `calorie-tracker-backup-${today()}.json`; a2.click(); URL.revokeObjectURL(a2.href); break;
+      a2.download = `calorie-tracker-${activeProfile().name.replace(/[^\w-]+/g, '_')}-backup-${today()}.json`; a2.click(); URL.revokeObjectURL(a2.href); break;
     }
     case 'import': $('#importFile').click(); break;
     case 'reset':
-      if (confirm('Delete ALL entries, history, and goals? This cannot be undone.')) {
+      if (confirm(`Delete ALL entries, history, goals and saved scans for ${activeProfile().name}? This cannot be undone.`)) {
         scans = []; saveScans(); renderScans();
         state = defaultState(); save(); ui.date = today(); ui.anchor = today(); render(); toast('Everything reset');
       }
@@ -1767,20 +1862,58 @@ $('#importFile').addEventListener('change', e => {
     try {
       const s = JSON.parse(r.result);
       if (!s || typeof s !== 'object' || !s.goal || !s.days) throw new Error();
+      if (!confirm(`Replace ${activeProfile().name}'s current data with this backup?`)) return;
       state = Object.assign(defaultState(), s); save(); render(); toast('Backup imported');
     } catch { toast('That file is not a valid backup.'); }
   };
   r.readAsText(f); e.target.value = '';
 });
 
+/* ================== Profiles UI ================== */
+function renderProfiles() {
+  $('#whoSel').innerHTML = profiles.list.map(p => `<option value="${esc(p.id)}"${p.id === profiles.active ? ' selected' : ''}>${esc(p.name)}</option>`).join('');
+  $('#pfName').value = activeProfile().name;
+  $('#pfDelete').disabled = profiles.list.length < 2;
+}
+function switchProfile(id) { profiles.active = id; saveProfiles(); location.reload(); }   // reload = clean slate for the other person
+$('#whoSel').addEventListener('change', e => switchProfile(e.target.value));
+$('#whoAdd').addEventListener('click', () => {
+  const name = (prompt('Name for the new person?') || '').trim().slice(0, 30);
+  if (!name) return;
+  const id = 'p' + uid();
+  profiles.list.push({ id, name }); switchProfile(id);
+});
+$('#pfForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const name = $('#pfName').value.trim().slice(0, 30); if (!name) return;
+  activeProfile().name = name; saveProfiles(); renderProfiles(); toast('Name saved');
+});
+$('#pfDelete').addEventListener('click', () => {
+  if (profiles.list.length < 2) return;
+  const p = activeProfile();
+  if (!confirm(`Permanently delete ${p.name} and ALL of their food, exercise, goals and saved scans? Export a backup first if you might want it.`)) return;
+  unstore(dataKeyFor(p.id)); unstore(scanKeyFor(p.id));
+  profiles.list = profiles.list.filter(x => x.id !== p.id);
+  switchProfile(profiles.list[0].id);
+});
+
+// if another tab changes the data, pick it up so this tab never overwrites it with stale data
+window.addEventListener('storage', e => {
+  if (e.key === null || e.key === PROFILES_KEY) { location.reload(); return; }
+  if (e.key === dataKey()) { state = load(); render(); }
+  else if (e.key === scanKeyFor(profiles.active)) { scans = loadScans(); renderScans(); }
+});
+
 /* ================== Boot ================== */
 function render() {
+  renderProfiles();
   if (ui.tab === 'diary') renderDiary();
   else if (ui.tab === 'exercise') renderExercise();
   else if (ui.tab === 'habits') renderHabits();
   else renderGoals();
 }
 render();
+if (loadWarning) alert(loadWarning);
 </script>
 </body>
 </html>
